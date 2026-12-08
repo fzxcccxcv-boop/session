@@ -20,8 +20,8 @@ from telethon.errors import (
 
 # --- CONFIGURATION ---
 BOT_TOKEN = "9037321991:AAHAvPXYRzwli3fVSmCGnO5lBQUZ8l8OiiE"
-API_ID = 34308628  # Your my.telegram.org API ID
-API_HASH = "d99006bc3ac1a2cf7e9c164c0d22e3fc"  # Your my.telegram.org API Hash
+API_ID = 34308628
+API_HASH = "d99006bc3ac1a2cf7e9c164c0d22e3fc"
 DB_FILE = "sessions_bot.db"
 
 logging.basicConfig(level=logging.INFO)
@@ -156,14 +156,57 @@ def instant_login_kb() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="🔄 Generate New Link", callback_data="refresh_link")]
     ])
 
+def retry_link_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔄 Retry Link Generation", callback_data="refresh_link")],
+        [InlineKeyboardButton(text="🔙 Back to Menu", callback_data="back_main")]
+    ])
+
 # --- BOT & DISPATCHER ---
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
 
-# Active logged-in clients keyed by Telegram account ID
 ACTIVE_CLIENTS: dict[int, TelegramClient] = {}
-# Temporary clients mid-authentication keyed by bot user_id
 PENDING_LOGINS: dict[int, TelegramClient] = {}
+
+# --- CONNECTION HELPERS (FIX for "Cannot send requests while disconnected") ---
+async def ensure_connected(client: TelegramClient) -> bool:
+    """Make sure the Telethon client is connected AND authorized."""
+    try:
+        if client is None:
+            return False
+        if not client.is_connected():
+            await client.connect()
+            await asyncio.sleep(0.3)
+        return await client.is_user_authorized()
+    except Exception as e:
+        logging.error(f"ensure_connected failed: {e}")
+        return False
+
+
+async def safe_qr_login(client: TelegramClient):
+    """
+    Robust wrapper around client.qr_login() that reconnects and retries
+    once if the client happens to be disconnected.
+    """
+    last_err = None
+    for attempt in range(2):
+        try:
+            if not client.is_connected():
+                await client.connect()
+                await asyncio.sleep(0.4)
+            return await client.qr_login()
+        except Exception as e:
+            last_err = e
+            logging.warning(f"qr_login attempt {attempt + 1} failed: {e}")
+            if attempt == 0:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+                await asyncio.sleep(1)
+    raise last_err
+
 
 async def cleanup_pending_client(user_id: int):
     client = PENDING_LOGINS.pop(user_id, None)
@@ -173,33 +216,43 @@ async def cleanup_pending_client(user_id: int):
         except Exception:
             pass
 
-# --- INSTANT LOGIN LINK (tg://login?token=...) ---
+
+# --- INSTANT LOGIN LINK ---
 async def send_instant_login_link(target_msg: Message, client: TelegramClient):
-    """Generate a one-tap Telegram deep link that logs into the account in the user's phone app."""
+    """Generate and send a one-tap tg://login?token=... deep link."""
     try:
-        qr_login = await client.qr_login()
+        qr_login = await safe_qr_login(client)
         login_url = qr_login.url
     except Exception as e:
-        logging.error(f"qr_login failed: {e}")
-        await target_msg.answer(
-            f"⚠️ Could not generate instant login link: `{str(e)[:120]}`",
-            parse_mode="Markdown"
-        )
+        logging.error(f"send_instant_login_link failed: {e}")
+        try:
+            await target_msg.answer(
+                "⚠️ **Instant login link could not be generated.**\n\n"
+                f"`{str(e)[:150]}`\n\n"
+                "Your account is still logged in — you can retry the link below.",
+                parse_mode="Markdown",
+                reply_markup=retry_link_kb()
+            )
+        except Exception:
+            pass
         return
 
-    info_msg = await target_msg.answer(
-        "🚀 **Instant Login to Telegram App**\n\n"
-        "Tap the link below **on your phone** to instantly log this account into your Telegram app "
-        "and see all messages syncing in real time:\n\n"
-        f"👉 [🔗 Open Telegram & Log In]({login_url})\n\n"
-        "⏱ *Link expires in ~30 seconds — tap 🔄 below for a fresh one.*\n"
-        "🔐 *If 2FA is enabled, you'll be prompted for your password inside the app.*",
-        parse_mode="Markdown",
-        disable_web_page_preview=True,
-        reply_markup=instant_login_kb()
-    )
+    try:
+        info_msg = await target_msg.answer(
+            "🚀 **Instant Login to Telegram App**\n\n"
+            "Tap the link below **on your phone** to instantly log this account into your Telegram app "
+            "and see all messages syncing in real time:\n\n"
+            f"👉 [🔗 Open Telegram & Log In]({login_url})\n\n"
+            "⏱ *Link expires in ~30 seconds — tap 🔄 below for a fresh one.*\n"
+            "🔐 *If 2FA is enabled, you'll be prompted for your password inside the app.*",
+            parse_mode="Markdown",
+            disable_web_page_preview=True,
+            reply_markup=instant_login_kb()
+        )
+    except Exception as e:
+        logging.error(f"Failed to send link message: {e}")
+        return
 
-    # Background waiter for a nice confirmation (silently expires if not used)
     asyncio.create_task(wait_for_qr_login(qr_login, info_msg, timeout=35))
 
 
@@ -216,7 +269,7 @@ async def wait_for_qr_login(qr_login, info_msg: Message, timeout: int = 35):
         except Exception:
             pass
     except asyncio.TimeoutError:
-        pass  # link expired, user can tap 🔄
+        pass
     except SessionPasswordNeededError:
         try:
             await info_msg.edit_text(
@@ -226,6 +279,8 @@ async def wait_for_qr_login(qr_login, info_msg: Message, timeout: int = 35):
             )
         except Exception:
             pass
+    except asyncio.CancelledError:
+        pass
     except Exception as e:
         logging.error(f"QR wait error: {e}")
 
@@ -237,11 +292,20 @@ async def cb_refresh_link(callback: CallbackQuery):
         await callback.answer("No active account found. Please log in first.", show_alert=True)
         return
 
-    _, client = result
+    tg_user_id, client = result
+
+    if not await ensure_connected(client):
+        await callback.answer(
+            "Client is disconnected. Please log in again from the menu.",
+            show_alert=True
+        )
+        return
+
     try:
-        qr_login = await client.qr_login()
+        qr_login = await safe_qr_login(client)
         login_url = qr_login.url
     except Exception as e:
+        logging.error(f"refresh_link qr_login failed: {e}")
         await callback.answer(f"Error: {str(e)[:100]}", show_alert=True)
         return
 
@@ -254,8 +318,8 @@ async def cb_refresh_link(callback: CallbackQuery):
             disable_web_page_preview=True,
             reply_markup=instant_login_kb()
         )
-    except Exception:
-        pass
+    except Exception as e:
+        logging.error(f"refresh_link edit failed: {e}")
 
     asyncio.create_task(wait_for_qr_login(qr_login, callback.message, timeout=35))
     await callback.answer("✅ New link generated")
@@ -299,7 +363,7 @@ async def finalize_account_login(
         parse_mode="Markdown"
     )
 
-    # Automatically send the instant login link for the Telegram app
+    # Generate instant login link (never raises — failures are reported inline)
     await send_instant_login_link(target_msg, client)
 
 
@@ -309,12 +373,13 @@ async def cmd_start(message: Message, state: FSMContext):
     await cleanup_pending_client(message.from_user.id)
     await state.clear()
     register_user(message.from_user.id)
-    welcome_text = (
+    await message.answer(
         f"👋 **Welcome, {message.from_user.first_name}!**\n\n"
         "Manage and connect your Telegram accounts seamlessly.\n"
-        "Choose an option below to get started:"
+        "Choose an option below to get started:",
+        reply_markup=main_menu_kb(),
+        parse_mode="Markdown"
     )
-    await message.answer(welcome_text, reply_markup=main_menu_kb(), parse_mode="Markdown")
 
 @dp.callback_query(F.data == "back_main")
 async def cb_back_main(callback: CallbackQuery, state: FSMContext):
@@ -338,7 +403,7 @@ async def cb_cancel_action(callback: CallbackQuery, state: FSMContext):
     )
     await callback.answer()
 
-# --- FLOW 1: PHONE + OTP + 2FA LOGIN ---
+# --- FLOW 1: PHONE + OTP + 2FA ---
 @dp.callback_query(F.data == "login_otp")
 async def cb_login_otp(callback: CallbackQuery, state: FSMContext):
     await cleanup_pending_client(callback.from_user.id)
@@ -415,7 +480,10 @@ async def handle_otp_input(message: Message, state: FSMContext):
 
         PENDING_LOGINS.pop(message.from_user.id, None)
         session_str = client.session.save()
-        await status_msg.delete()
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
         await finalize_account_login(message, message.from_user.id, client, session_str, show_session_key=True)
         await state.clear()
 
@@ -460,7 +528,10 @@ async def handle_2fa_input(message: Message, state: FSMContext):
 
         PENDING_LOGINS.pop(message.from_user.id, None)
         session_str = client.session.save()
-        await status_msg.delete()
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
         await finalize_account_login(message, message.from_user.id, client, session_str, show_session_key=True)
         await state.clear()
 
@@ -471,7 +542,7 @@ async def handle_2fa_input(message: Message, state: FSMContext):
         await state.clear()
         await status_msg.edit_text(f"⚠️ **2FA Error:** `{str(e)}`", reply_markup=back_kb(), parse_mode="Markdown")
 
-# --- FLOW 2: DIRECT LOGIN (SESSION STRING) ---
+# --- FLOW 2: DIRECT LOGIN ---
 @dp.callback_query(F.data == "direct_login_start")
 async def cb_direct_login_start(callback: CallbackQuery, state: FSMContext):
     await cleanup_pending_client(callback.from_user.id)
@@ -513,30 +584,52 @@ async def cb_execute_direct_login(callback: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     session_str = data.get("session_string")
 
-    await callback.message.edit_text("⏳ **Connecting to Telegram... Please wait.**", parse_mode="Markdown")
+    status_msg = await callback.message.edit_text(
+        "⏳ **Connecting to Telegram... Please wait.**",
+        parse_mode="Markdown"
+    )
 
     client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
+    connected = False
     try:
         await client.connect()
+        connected = True
         if not await client.is_user_authorized():
             await client.disconnect()
+            connected = False
             await callback.message.edit_text(
                 "❌ **Login Failed!**\nThis session string is expired, revoked, or invalid.",
                 reply_markup=back_kb(),
                 parse_mode="Markdown"
             )
             await state.clear()
+            await callback.answer()
             return
 
-        await callback.message.delete()
+        # ⚠️ FIX: do NOT delete callback.message here.
+        # We keep it as the target so finalize/answer works.
         await finalize_account_login(callback.message, callback.from_user.id, client, session_str, show_session_key=False)
+
+        # Safe cleanup of the "Connecting..." message now that finalize finished.
+        try:
+            await callback.message.delete()
+        except Exception:
+            pass
+
     except Exception as e:
-        await client.disconnect()
-        await callback.message.edit_text(
-            f"⚠️ **Connection Error:**\n`{str(e)}`",
-            reply_markup=back_kb(),
-            parse_mode="Markdown"
-        )
+        if connected:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+        try:
+            await callback.message.edit_text(
+                f"⚠️ **Connection Error:**\n`{str(e)[:150]}`",
+                reply_markup=back_kb(),
+                parse_mode="Markdown"
+            )
+        except Exception:
+            pass
     finally:
         await state.clear()
         await callback.answer()
