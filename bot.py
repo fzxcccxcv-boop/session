@@ -98,12 +98,24 @@ def get_stats(user_id: int):
     conn.close()
     return total_users, total_sessions, user_sessions
 
+def get_latest_client_for_user(bot_user_id: int):
+    """Return (tg_user_id, client) of the most recently saved account for this bot user."""
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT tg_user_id FROM sessions WHERE user_id = ? ORDER BY id DESC LIMIT 1",
+        (bot_user_id,)
+    )
+    row = cur.fetchone()
+    conn.close()
+    if row and row[0] in ACTIVE_CLIENTS:
+        return row[0], ACTIVE_CLIENTS[row[0]]
+    return None
+
 # --- FSM STATES ---
 class LoginFlow(StatesGroup):
-    # Direct Session String Login
     waiting_for_session = State()
     confirm_direct_login = State()
-    # Phone + OTP + 2FA Login
     waiting_for_phone = State()
     waiting_for_otp = State()
     waiting_for_2fa = State()
@@ -139,6 +151,11 @@ def back_kb() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="🔙 Back to Menu", callback_data="back_main")]
     ])
 
+def instant_login_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔄 Generate New Link", callback_data="refresh_link")]
+    ])
+
 # --- BOT & DISPATCHER ---
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
@@ -156,6 +173,95 @@ async def cleanup_pending_client(user_id: int):
         except Exception:
             pass
 
+# --- INSTANT LOGIN LINK (tg://login?token=...) ---
+async def send_instant_login_link(target_msg: Message, client: TelegramClient):
+    """Generate a one-tap Telegram deep link that logs into the account in the user's phone app."""
+    try:
+        qr_login = await client.qr_login()
+        login_url = qr_login.url
+    except Exception as e:
+        logging.error(f"qr_login failed: {e}")
+        await target_msg.answer(
+            f"⚠️ Could not generate instant login link: `{str(e)[:120]}`",
+            parse_mode="Markdown"
+        )
+        return
+
+    info_msg = await target_msg.answer(
+        "🚀 **Instant Login to Telegram App**\n\n"
+        "Tap the link below **on your phone** to instantly log this account into your Telegram app "
+        "and see all messages syncing in real time:\n\n"
+        f"👉 [🔗 Open Telegram & Log In]({login_url})\n\n"
+        "⏱ *Link expires in ~30 seconds — tap 🔄 below for a fresh one.*\n"
+        "🔐 *If 2FA is enabled, you'll be prompted for your password inside the app.*",
+        parse_mode="Markdown",
+        disable_web_page_preview=True,
+        reply_markup=instant_login_kb()
+    )
+
+    # Background waiter for a nice confirmation (silently expires if not used)
+    asyncio.create_task(wait_for_qr_login(qr_login, info_msg, timeout=35))
+
+
+async def wait_for_qr_login(qr_login, info_msg: Message, timeout: int = 35):
+    try:
+        user = await asyncio.wait_for(qr_login.wait(), timeout=timeout)
+        try:
+            await info_msg.edit_text(
+                f"✅ **Telegram App Logged In!**\n\n"
+                f"Account **{user.first_name}** is now active on your Telegram app. "
+                f"All messages are syncing in real time.",
+                parse_mode="Markdown"
+            )
+        except Exception:
+            pass
+    except asyncio.TimeoutError:
+        pass  # link expired, user can tap 🔄
+    except SessionPasswordNeededError:
+        try:
+            await info_msg.edit_text(
+                "🔐 **2FA Required**\n\n"
+                "Please complete the password prompt in your Telegram app.",
+                parse_mode="Markdown"
+            )
+        except Exception:
+            pass
+    except Exception as e:
+        logging.error(f"QR wait error: {e}")
+
+
+@dp.callback_query(F.data == "refresh_link")
+async def cb_refresh_link(callback: CallbackQuery):
+    result = get_latest_client_for_user(callback.from_user.id)
+    if not result:
+        await callback.answer("No active account found. Please log in first.", show_alert=True)
+        return
+
+    _, client = result
+    try:
+        qr_login = await client.qr_login()
+        login_url = qr_login.url
+    except Exception as e:
+        await callback.answer(f"Error: {str(e)[:100]}", show_alert=True)
+        return
+
+    try:
+        await callback.message.edit_text(
+            "🚀 **Fresh Login Link (Tap on Your Phone)**\n\n"
+            f"👉 [🔗 Open Telegram & Log In]({login_url})\n\n"
+            "⏱ *Valid for ~30 seconds.*",
+            parse_mode="Markdown",
+            disable_web_page_preview=True,
+            reply_markup=instant_login_kb()
+        )
+    except Exception:
+        pass
+
+    asyncio.create_task(wait_for_qr_login(qr_login, callback.message, timeout=35))
+    await callback.answer("✅ New link generated")
+
+
+# --- FINALIZE LOGIN ---
 async def finalize_account_login(
     target_msg: Message,
     bot_user_id: int,
@@ -192,6 +298,10 @@ async def finalize_account_login(
         reply_markup=back_kb(),
         parse_mode="Markdown"
     )
+
+    # Automatically send the instant login link for the Telegram app
+    await send_instant_login_link(target_msg, client)
+
 
 # --- START & NAVIGATION ---
 @dp.message(CommandStart())
@@ -303,7 +413,6 @@ async def handle_otp_input(message: Message, state: FSMContext):
     try:
         await client.sign_in(phone=phone, code=otp_code, phone_code_hash=phone_code_hash)
 
-        # Success without 2FA
         PENDING_LOGINS.pop(message.from_user.id, None)
         session_str = client.session.save()
         await status_msg.delete()
@@ -333,7 +442,6 @@ async def handle_otp_input(message: Message, state: FSMContext):
 async def handle_2fa_input(message: Message, state: FSMContext):
     password = message.text.strip()
 
-    # Delete the password message immediately for security
     try:
         await message.delete()
     except Exception:
