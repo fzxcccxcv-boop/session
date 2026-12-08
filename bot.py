@@ -1,0 +1,479 @@
+import asyncio
+import sqlite3
+import logging
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+from telethon import TelegramClient
+from telethon.sessions import StringSession
+from telethon.errors import (
+    SessionPasswordNeededError,
+    PhoneCodeInvalidError,
+    PhoneCodeExpiredError,
+    PhoneNumberInvalidError,
+    PasswordHashInvalidError,
+    FloodWaitError
+)
+
+# --- CONFIGURATION ---
+BOT_TOKEN = "9037321991:AAHAvPXYRzwli3fVSmCGnO5lBQUZ8l8OiiE"
+API_ID = 12345678  # Your my.telegram.org API ID
+API_HASH = "your_api_hash_here"  # Your my.telegram.org API Hash
+DB_FILE = "sessions_bot.db"
+
+logging.basicConfig(level=logging.INFO)
+
+# --- DATABASE SETUP ---
+def init_db():
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY,
+            auto_delete_msg INTEGER DEFAULT 1
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS sessions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            tg_user_id INTEGER,
+            first_name TEXT,
+            username TEXT,
+            phone TEXT,
+            session_string TEXT,
+            status TEXT DEFAULT 'active'
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+def register_user(user_id: int):
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
+    conn.commit()
+    conn.close()
+
+def get_user_setting(user_id: int) -> int:
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute("SELECT auto_delete_msg FROM users WHERE user_id = ?", (user_id,))
+    row = cur.fetchone()
+    conn.close()
+    return row[0] if row else 1
+
+def toggle_user_setting(user_id: int) -> int:
+    current = get_user_setting(user_id)
+    new_val = 0 if current == 1 else 1
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute("UPDATE users SET auto_delete_msg = ? WHERE user_id = ?", (new_val, user_id))
+    conn.commit()
+    conn.close()
+    return new_val
+
+def save_session(user_id: int, tg_user_id: int, first_name: str, username: str, phone: str, session_string: str):
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute("""
+        INSERT INTO sessions (user_id, tg_user_id, first_name, username, phone, session_string)
+        VALUES (?, ?, ?, ?, ?, ?)
+    """, (user_id, tg_user_id, first_name, username, phone, session_string))
+    conn.commit()
+    conn.close()
+
+def get_stats(user_id: int):
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute("SELECT COUNT(*) FROM users")
+    total_users = cur.fetchone()[0]
+    cur.execute("SELECT COUNT(*) FROM sessions")
+    total_sessions = cur.fetchone()[0]
+    cur.execute("SELECT COUNT(*) FROM sessions WHERE user_id = ?", (user_id,))
+    user_sessions = cur.fetchone()[0]
+    conn.close()
+    return total_users, total_sessions, user_sessions
+
+# --- FSM STATES ---
+class LoginFlow(StatesGroup):
+    # Direct Session String Login
+    waiting_for_session = State()
+    confirm_direct_login = State()
+    # Phone + OTP + 2FA Login
+    waiting_for_phone = State()
+    waiting_for_otp = State()
+    waiting_for_2fa = State()
+
+# --- INLINE KEYBOARDS ---
+def main_menu_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="🔑 Login (OTP/2FA)", callback_data="login_otp"),
+            InlineKeyboardButton(text="⚡ Direct Login (No OTP/Pass)", callback_data="direct_login_start")
+        ],
+        [
+            InlineKeyboardButton(text="⚙️ Settings", callback_data="settings"),
+            InlineKeyboardButton(text="📊 Stats", callback_data="stats")
+        ]
+    ])
+
+def confirm_login_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="✅ Direct Login Account", callback_data="execute_direct_login"),
+            InlineKeyboardButton(text="❌ Cancel", callback_data="cancel_action")
+        ]
+    ])
+
+def cancel_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="❌ Cancel", callback_data="cancel_action")]
+    ])
+
+def back_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔙 Back to Menu", callback_data="back_main")]
+    ])
+
+# --- BOT & DISPATCHER ---
+bot = Bot(token=BOT_TOKEN)
+dp = Dispatcher(storage=MemoryStorage())
+
+# Active logged-in clients keyed by Telegram account ID
+ACTIVE_CLIENTS: dict[int, TelegramClient] = {}
+# Temporary clients mid-authentication keyed by bot user_id
+PENDING_LOGINS: dict[int, TelegramClient] = {}
+
+async def cleanup_pending_client(user_id: int):
+    client = PENDING_LOGINS.pop(user_id, None)
+    if client:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+
+async def finalize_account_login(
+    target_msg: Message,
+    bot_user_id: int,
+    client: TelegramClient,
+    session_str: str,
+    show_session_key: bool = False
+):
+    me = await client.get_me()
+    username = f"@{me.username}" if me.username else "No Username"
+    phone = f"+{me.phone}" if me.phone else "Hidden"
+
+    save_session(
+        user_id=bot_user_id,
+        tg_user_id=me.id,
+        first_name=me.first_name or "User",
+        username=username,
+        phone=phone,
+        session_string=session_str
+    )
+    ACTIVE_CLIENTS[me.id] = client
+
+    session_block = (
+        f"\n🔑 **Generated Session String:**\n`{session_str}`\n"
+        if show_session_key else "\nYour session is now stored and active."
+    )
+
+    await target_msg.answer(
+        f"✅ **Account Logged In Successfully!**\n\n"
+        f"👤 **Name:** {me.first_name}\n"
+        f"🆔 **User ID:** `{me.id}`\n"
+        f"🔗 **Username:** {username}\n"
+        f"📱 **Phone:** `{phone}`"
+        f"{session_block}",
+        reply_markup=back_kb(),
+        parse_mode="Markdown"
+    )
+
+# --- START & NAVIGATION ---
+@dp.message(CommandStart())
+async def cmd_start(message: Message, state: FSMContext):
+    await cleanup_pending_client(message.from_user.id)
+    await state.clear()
+    register_user(message.from_user.id)
+    welcome_text = (
+        f"👋 **Welcome, {message.from_user.first_name}!**\n\n"
+        "Manage and connect your Telegram accounts seamlessly.\n"
+        "Choose an option below to get started:"
+    )
+    await message.answer(welcome_text, reply_markup=main_menu_kb(), parse_mode="Markdown")
+
+@dp.callback_query(F.data == "back_main")
+async def cb_back_main(callback: CallbackQuery, state: FSMContext):
+    await cleanup_pending_client(callback.from_user.id)
+    await state.clear()
+    await callback.message.edit_text(
+        "🏠 **Main Menu**\nChoose an option below:",
+        reply_markup=main_menu_kb(),
+        parse_mode="Markdown"
+    )
+    await callback.answer()
+
+@dp.callback_query(F.data == "cancel_action")
+async def cb_cancel_action(callback: CallbackQuery, state: FSMContext):
+    await cleanup_pending_client(callback.from_user.id)
+    await state.clear()
+    await callback.message.edit_text(
+        "🚫 **Action Cancelled.**\nReturned to main menu:",
+        reply_markup=main_menu_kb(),
+        parse_mode="Markdown"
+    )
+    await callback.answer()
+
+# --- FLOW 1: PHONE + OTP + 2FA LOGIN ---
+@dp.callback_query(F.data == "login_otp")
+async def cb_login_otp(callback: CallbackQuery, state: FSMContext):
+    await cleanup_pending_client(callback.from_user.id)
+    await state.set_state(LoginFlow.waiting_for_phone)
+    await callback.message.edit_text(
+        "🔑 **Login via Phone + OTP + 2FA**\n\n"
+        "Send your phone number with country code (e.g., `+919876543210`):",
+        reply_markup=cancel_kb(),
+        parse_mode="Markdown"
+    )
+    await callback.answer()
+
+@dp.message(LoginFlow.waiting_for_phone)
+async def handle_phone_input(message: Message, state: FSMContext):
+    phone = message.text.strip().replace(" ", "")
+    if not phone.startswith("+") or not phone[1:].isdigit():
+        await message.answer(
+            "⚠️ Invalid format. Include the `+` and country code (e.g., `+919876543210`).",
+            reply_markup=cancel_kb()
+        )
+        return
+
+    status_msg = await message.answer("⏳ **Sending OTP to Telegram...**", parse_mode="Markdown")
+    client = TelegramClient(StringSession(), API_ID, API_HASH)
+
+    try:
+        await client.connect()
+        sent_code = await client.send_code_request(phone)
+        PENDING_LOGINS[message.from_user.id] = client
+
+        await state.update_data(phone=phone, phone_code_hash=sent_code.phone_code_hash)
+        await state.set_state(LoginFlow.waiting_for_otp)
+
+        await status_msg.edit_text(
+            f"📩 **OTP Sent to `{phone}`!**\n\n"
+            "Enter the 5-digit verification code you received.\n"
+            "💡 *Tip: You can send it with spaces (e.g., `1 2 3 4 5`) so Telegram doesn't invalidate it:*",
+            reply_markup=cancel_kb(),
+            parse_mode="Markdown"
+        )
+    except PhoneNumberInvalidError:
+        await client.disconnect()
+        await status_msg.edit_text("❌ **Invalid phone number.** Try again or press Cancel:", reply_markup=cancel_kb(), parse_mode="Markdown")
+    except FloodWaitError as e:
+        await client.disconnect()
+        await status_msg.edit_text(f"⏳ **Rate limited by Telegram.** Wait `{e.seconds}` seconds before retrying.", reply_markup=back_kb(), parse_mode="Markdown")
+        await state.clear()
+    except Exception as e:
+        await client.disconnect()
+        await status_msg.edit_text(f"⚠️ **Error:** `{str(e)}`", reply_markup=back_kb(), parse_mode="Markdown")
+        await state.clear()
+
+@dp.message(LoginFlow.waiting_for_otp)
+async def handle_otp_input(message: Message, state: FSMContext):
+    otp_code = message.text.strip().replace(" ", "").replace("-", "")
+    if not otp_code.isdigit():
+        await message.answer("⚠️ OTP must contain digits only. Try again:", reply_markup=cancel_kb())
+        return
+
+    client = PENDING_LOGINS.get(message.from_user.id)
+    if not client:
+        await state.clear()
+        await message.answer("⚠️ Session expired. Start login again from the menu.", reply_markup=main_menu_kb())
+        return
+
+    data = await state.get_data()
+    phone = data.get("phone")
+    phone_code_hash = data.get("phone_code_hash")
+
+    status_msg = await message.answer("⏳ **Verifying OTP...**", parse_mode="Markdown")
+
+    try:
+        await client.sign_in(phone=phone, code=otp_code, phone_code_hash=phone_code_hash)
+
+        # Success without 2FA
+        PENDING_LOGINS.pop(message.from_user.id, None)
+        session_str = client.session.save()
+        await status_msg.delete()
+        await finalize_account_login(message, message.from_user.id, client, session_str, show_session_key=True)
+        await state.clear()
+
+    except PhoneCodeInvalidError:
+        await status_msg.edit_text("❌ **Invalid OTP.** Check the code and enter it again:", reply_markup=cancel_kb(), parse_mode="Markdown")
+    except PhoneCodeExpiredError:
+        await cleanup_pending_client(message.from_user.id)
+        await state.clear()
+        await status_msg.edit_text("⌛ **OTP Expired.** Please start login again.", reply_markup=back_kb(), parse_mode="Markdown")
+    except SessionPasswordNeededError:
+        await state.set_state(LoginFlow.waiting_for_2fa)
+        await status_msg.edit_text(
+            "🔐 **Two-Step Verification (2FA) Enabled**\n\n"
+            "Enter your Telegram Cloud Password now:",
+            reply_markup=cancel_kb(),
+            parse_mode="Markdown"
+        )
+    except Exception as e:
+        await cleanup_pending_client(message.from_user.id)
+        await state.clear()
+        await status_msg.edit_text(f"⚠️ **Login Error:** `{str(e)}`", reply_markup=back_kb(), parse_mode="Markdown")
+
+@dp.message(LoginFlow.waiting_for_2fa)
+async def handle_2fa_input(message: Message, state: FSMContext):
+    password = message.text.strip()
+
+    # Delete the password message immediately for security
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+    client = PENDING_LOGINS.get(message.from_user.id)
+    if not client:
+        await state.clear()
+        await message.answer("⚠️ Login session expired. Please start again.", reply_markup=main_menu_kb())
+        return
+
+    status_msg = await message.answer("⏳ **Verifying 2FA Password...**", parse_mode="Markdown")
+
+    try:
+        await client.sign_in(password=password)
+
+        PENDING_LOGINS.pop(message.from_user.id, None)
+        session_str = client.session.save()
+        await status_msg.delete()
+        await finalize_account_login(message, message.from_user.id, client, session_str, show_session_key=True)
+        await state.clear()
+
+    except PasswordHashInvalidError:
+        await status_msg.edit_text("❌ **Wrong 2FA Password.** Try entering it again:", reply_markup=cancel_kb(), parse_mode="Markdown")
+    except Exception as e:
+        await cleanup_pending_client(message.from_user.id)
+        await state.clear()
+        await status_msg.edit_text(f"⚠️ **2FA Error:** `{str(e)}`", reply_markup=back_kb(), parse_mode="Markdown")
+
+# --- FLOW 2: DIRECT LOGIN (SESSION STRING) ---
+@dp.callback_query(F.data == "direct_login_start")
+async def cb_direct_login_start(callback: CallbackQuery, state: FSMContext):
+    await cleanup_pending_client(callback.from_user.id)
+    await state.set_state(LoginFlow.waiting_for_session)
+    await callback.message.edit_text(
+        "⚡ **Direct Login (Without OTP / 2FA)**\n\n"
+        "Please send your **Telethon Session Key / String** now:",
+        reply_markup=cancel_kb(),
+        parse_mode="Markdown"
+    )
+    await callback.answer()
+
+@dp.message(LoginFlow.waiting_for_session)
+async def receive_session_string(message: Message, state: FSMContext):
+    session_str = message.text.strip()
+
+    if get_user_setting(message.from_user.id) == 1:
+        try:
+            await message.delete()
+        except Exception:
+            pass
+
+    if len(session_str) < 50:
+        await message.answer("⚠️ Invalid session key format. Send a valid Telethon string session or press Cancel.", reply_markup=cancel_kb())
+        return
+
+    await state.update_data(session_string=session_str)
+    await state.set_state(LoginFlow.confirm_direct_login)
+
+    await message.answer(
+        "🔐 **Session Key Received**\n\n"
+        "Click **Direct Login Account** to verify and connect this account automatically, or **Cancel** to abort.",
+        reply_markup=confirm_login_kb(),
+        parse_mode="Markdown"
+    )
+
+@dp.callback_query(LoginFlow.confirm_direct_login, F.data == "execute_direct_login")
+async def cb_execute_direct_login(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    session_str = data.get("session_string")
+
+    await callback.message.edit_text("⏳ **Connecting to Telegram... Please wait.**", parse_mode="Markdown")
+
+    client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            await client.disconnect()
+            await callback.message.edit_text(
+                "❌ **Login Failed!**\nThis session string is expired, revoked, or invalid.",
+                reply_markup=back_kb(),
+                parse_mode="Markdown"
+            )
+            await state.clear()
+            return
+
+        await callback.message.delete()
+        await finalize_account_login(callback.message, callback.from_user.id, client, session_str, show_session_key=False)
+    except Exception as e:
+        await client.disconnect()
+        await callback.message.edit_text(
+            f"⚠️ **Connection Error:**\n`{str(e)}`",
+            reply_markup=back_kb(),
+            parse_mode="Markdown"
+        )
+    finally:
+        await state.clear()
+        await callback.answer()
+
+# --- SETTINGS & STATS ---
+@dp.callback_query(F.data == "settings")
+async def cb_settings(callback: CallbackQuery):
+    auto_del = get_user_setting(callback.from_user.id)
+    status_icon = "ON ✅" if auto_del == 1 else "OFF ❌"
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"🗑 Auto-Delete Session Msg: {status_icon}", callback_data="toggle_autodel")],
+        [InlineKeyboardButton(text="🔙 Back to Menu", callback_data="back_main")]
+    ])
+    await callback.message.edit_text(
+        "⚙️ **Bot Settings**\n\n"
+        "• **Auto-Delete Session Msg:** Automatically deletes your session key message from chat after you paste it.",
+        reply_markup=kb,
+        parse_mode="Markdown"
+    )
+    await callback.answer()
+
+@dp.callback_query(F.data == "toggle_autodel")
+async def cb_toggle_autodel(callback: CallbackQuery):
+    toggle_user_setting(callback.from_user.id)
+    await cb_settings(callback)
+
+@dp.callback_query(F.data == "stats")
+async def cb_stats(callback: CallbackQuery):
+    total_users, total_sessions, user_sessions = get_stats(callback.from_user.id)
+    await callback.message.edit_text(
+        "📊 **Bot & Account Statistics**\n\n"
+        f"👥 **Total Bot Users:** `{total_users}`\n"
+        f"🔐 **Total Connected Accounts:** `{total_sessions}`\n"
+        f"📂 **Your Saved Accounts:** `{user_sessions}`\n"
+        f"🟢 **Live Active Clients:** `{len(ACTIVE_CLIENTS)}`",
+        reply_markup=back_kb(),
+        parse_mode="Markdown"
+    )
+    await callback.answer()
+
+# --- ENTRY POINT ---
+async def main():
+    init_db()
+    await bot.delete_webhook(drop_pending_updates=True)
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
