@@ -20,8 +20,8 @@ from telethon.errors import (
 
 # --- CONFIGURATION ---
 BOT_TOKEN = "9037321991:AAHAvPXYRzwli3fVSmCGnO5lBQUZ8l8OiiE"
-API_ID = 12345678  # Your my.telegram.org API ID
-API_HASH = "your_api_hash_here"  # Your my.telegram.org API Hash
+API_ID = 34308628  # Your my.telegram.org API ID
+API_HASH = "d99006bc3ac1a2cf7e9c164c0d22e3fc"  # Your my.telegram.org API Hash
 DB_FILE = "sessions_bot.db"
 
 logging.basicConfig(level=logging.INFO)
